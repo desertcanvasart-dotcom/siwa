@@ -38,7 +38,7 @@ import {
   type SiteContent,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, and, sql } from "drizzle-orm";
+import { eq, and, lte, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { seedHotels, seedBlogPosts, seedExperiences } from "./seed-data";
 import { tourDetailsBySlug } from "./tour-details-seed";
@@ -1126,7 +1126,10 @@ export class MemStorage implements IStorage {
 
   // Blog post operations
   async getBlogPosts(): Promise<BlogPost[]> {
-    return Array.from(this.blogPostsMap.values()).filter((p) => p.isPublished);
+    const now = Date.now();
+    return Array.from(this.blogPostsMap.values()).filter(
+      (p) => p.isPublished && (!p.publishedAt || new Date(p.publishedAt).getTime() <= now),
+    );
   }
 
   async getAllBlogPosts(): Promise<BlogPost[]> {
@@ -1138,7 +1141,11 @@ export class MemStorage implements IStorage {
   }
 
   async getBlogPostBySlug(slug: string): Promise<BlogPost | undefined> {
-    return Array.from(this.blogPostsMap.values()).find((p) => p.slug === slug);
+    const post = Array.from(this.blogPostsMap.values()).find((p) => p.slug === slug);
+    if (post && post.isPublished && post.publishedAt && new Date(post.publishedAt).getTime() > Date.now()) {
+      return undefined;
+    }
+    return post;
   }
 
   async createBlogPost(insertPost: InsertBlogPost): Promise<BlogPost> {
@@ -1674,7 +1681,14 @@ export class PgStorage extends MemStorage {
   async getBlogPosts(): Promise<BlogPost[]> {
     if (!db) return super.getBlogPosts();
     await this.blogSeedPromise;
-    return db.select().from(blogPosts).where(eq(blogPosts.isPublished, true));
+    // Scheduled posts: isPublished=true with a future publishedAt stay
+    // hidden from the public list/detail routes until that date, so
+    // content can be queued up ahead of time (see getBlogPostBySlug
+    // below for the matching single-post gate).
+    return db
+      .select()
+      .from(blogPosts)
+      .where(and(eq(blogPosts.isPublished, true), lte(blogPosts.publishedAt, new Date())));
   }
 
   async getAllBlogPosts(): Promise<BlogPost[]> {
@@ -1694,7 +1708,14 @@ export class PgStorage extends MemStorage {
     if (!db) return super.getBlogPostBySlug(slug);
     await this.blogSeedPromise;
     const rows = await db.select().from(blogPosts).where(eq(blogPosts.slug, slug));
-    return rows[0];
+    const post = rows[0];
+    // Keep a scheduled-but-not-yet-due post unreachable by direct URL too,
+    // same gate as the list route above. Admin reads go through
+    // getAllBlogPosts()/getBlogPost(id), which are unaffected.
+    if (post && post.isPublished && post.publishedAt && new Date(post.publishedAt).getTime() > Date.now()) {
+      return undefined;
+    }
+    return post;
   }
 
   async createBlogPost(insert: InsertBlogPost): Promise<BlogPost> {
